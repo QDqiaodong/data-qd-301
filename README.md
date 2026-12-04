@@ -44,6 +44,32 @@ backfill retried: added=1; boundary=5 burning active=True; audit=(1, (('add', 4,
 Reopen the same database to keep evaluating and reconciling; batches, acknowledgements and receipts are durable. SQLite serializes writers, so a caller driving `record`/`evaluate`/`backfill` serially can let `poll`/`ack` run concurrently while a report source stalls.
 
 
+## Rolling retention and on-duty cases
+
+A monitor keeps every observation bucket until `compact(boundary)` advances the retention anchor. The boundary must be a boundary the monitor actually evaluated and can still correct; re-submitting the latest successful anchor returns the same result and only reclaims content already made unreferenced. An earlier anchor, a boundary that was never evaluated, or an invalid argument raises `ValueError` and leaves state unchanged. An existing database starts from its current correction start, so the first compaction keeps the familiar range.
+
+`compact(boundary)` deactivates ordinary raw buckets earlier than `boundary - policy.long` and returns that tick, the earliest a *new* case may later capture. Before the first compaction the earliest capturable tick is 0. The anchor and the corrections at or before it are frozen: the anchor's activity bit is the result of the current corrected history, and later `backfill` may only add still-missing buckets at or above the anchor, continuing the correction from that activity bit. Legacy `transitions`, successful report receipts, confirmed corrections and already-issued batches are untouched; `poll`/`ack` can still deliver the corrected sequence, and `release_evidence()` keeps reporting the latest evaluated boundary because compaction moves neither that boundary nor the raw buckets the windows still need.
+
+`capture(start, stop)` snapshots the sealed interval `[start, stop)` (length 1–8192) and returns an incrementing `case_id`. Each monitor holds at most two resident cases, which may overlap. The case stores the raw buckets or their absence exactly as committed at capture time; later backfills, compactions and reopening never change it, and an ordinary old database needs no case to upgrade. `evidence_page(case_id, start, limit=128)` returns `(next_start, rows)` over the case only, ascending by tick, with `(tick, None, None)` for a missing bucket; `next_start` is `None` once read through the case's `stop`, and reading at `stop` returns `(None, ())`. `release_capture(case_id)` releases a case and returns `None`; repeating it is harmless, and the next compaction (including a retry of the same anchor) may reclaim raw content that no case still references. A released case can no longer be read and its id is never reused, while other overlapping cases keep working. Tick, case-id and page-size arguments are non-boolean integers up to `2**63 - 1`; an unknown or released case, a page outside the case, a capture below the retired floor or beyond capacity, and invalid arguments all raise `ValueError`.
+
+Reads (`evidence_page`, `transitions`, poll/ack, `release_evidence`) run from other processes without an open cursor or uncommitted transaction; the caller only saves `case_id` and the next tick. `capture`, `release_capture` and `compact` are ordinary operations in the serial `record`/`evaluate`/`backfill` write sequence and commit atomically.
+
+```python
+from burn_alert import Monitor, Policy
+
+monitor = Monitor('slo.db', Policy(short=1, long=3, error_budget_ppm=10_000, multiplier=2))
+case = monitor.capture(0, 6)                 # snapshot the sealed interval
+next_start, rows = monitor.evidence_page(case, 0, limit=2)
+while next_start is not None:                # another process may resume here
+    next_start, rows = monitor.evidence_page(case, next_start, limit=2)
+monitor.compact(4)                           # retire raw ticks below 4 - 3 = 1
+monitor.release_capture(case)                # the id stays reserved; pages now fail
+monitor.compact(4)                           # reclaims the released case's space
+```
+
+Run the temporary-database walkthrough with `python3 -B retention_demo.py`. It prints the two overlapping snapshots, a resumed page, the retired floor, a rejected capture, and the post-release reads.
+
+
 ## Multi-target release admission
 
 `Monitor.release_evidence()` reads one committed version and returns `(boundary, short, long, status)` for the most recently evaluated boundary. The status is `healthy`, `burning` or `unknown` (`unknown` before the first evaluation, with `None` windows and boundary). It never creates an evaluation, moves the sealing boundary or emits notifications; the status describes the evidence at the boundary even when the retained alert flag is still active.
@@ -89,6 +115,7 @@ python3 -m venv .venv
 .venv/bin/python -B demo.py
 .venv/bin/python -B backfill_demo.py
 .venv/bin/python -B release_demo.py
+.venv/bin/python -B retention_demo.py
 ```
 
 Expected demonstration output

@@ -16,6 +16,9 @@ _MAX_CLAIMS = 8
 _MAX_ACTIVE_CHANGES = 64
 _MAX_GRANTED_IDS = 4096
 _MAX_RELEASE_LONG = 4096
+_MAX_CAPTURES = 2
+_MAX_CAPTURE_SPAN = 8192
+_MAX_EVIDENCE_PAGE = 128
 _EVIDENCE_ROUNDS = 8
 
 
@@ -91,6 +94,26 @@ class Monitor:
                 if had_settings:
                     db.execute('INSERT INTO prefix SELECT boundary, action FROM transitions')
                     db.execute('INSERT INTO expected SELECT boundary, action FROM transitions')
+            # Retention anchor: the last committed compact boundary, its activity
+            # result and the earliest tick a new case may still capture (floor).
+            db.execute('CREATE TABLE IF NOT EXISTS anchor (id INTEGER PRIMARY KEY CHECK(id=1), '
+                       'boundary INTEGER NOT NULL, active INTEGER NOT NULL, '
+                       'floor INTEGER NOT NULL, committed INTEGER NOT NULL)')
+            base, base_active = db.execute(
+                'SELECT base_boundary, base_active FROM meta').fetchone()
+            db.execute('INSERT OR IGNORE INTO anchor VALUES (1,?,?,0,0)',
+                       (base, int(base_active)))
+            # Cases are captured snapshots; capacity is two resident cases and ids
+            # grow monotonically, so a legal case number is never reused.
+            db.execute('CREATE TABLE IF NOT EXISTS captures (id INTEGER PRIMARY KEY CHECK(id=1), '
+                       'next_id INTEGER NOT NULL)')
+            db.execute('INSERT OR IGNORE INTO captures VALUES (1,1)')
+            db.execute('CREATE TABLE IF NOT EXISTS cases (case_id INTEGER PRIMARY KEY, '
+                       'start INTEGER NOT NULL, stop INTEGER NOT NULL, '
+                       'released INTEGER NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS case_rows (case_id INTEGER NOT NULL, '
+                       'tick INTEGER NOT NULL, requests TEXT NOT NULL, errors TEXT NOT NULL, '
+                       'PRIMARY KEY(case_id, tick))')
 
     @contextmanager
     def _db(self, *, write=False):
@@ -128,12 +151,15 @@ class Monitor:
 
     def _recompute(self, db, base_active):
         """Rebuild ``expected`` from the fixed prefix and the evaluated history."""
+        base = db.execute('SELECT base_boundary FROM meta').fetchone()[0]
         boundaries = [row[0] for row in
                       db.execute('SELECT boundary FROM history ORDER BY boundary')]
         transitions = []
         active = bool(base_active)
         limit = self.policy.error_budget_ppm * self.policy.multiplier
         for boundary in boundaries:
+            if boundary <= base:
+                continue  # corrections at and before the retention anchor are fixed
             short = self._window(db, boundary, self.policy.short)
             long = self._window(db, boundary, self.policy.long)
             sufficient = (long.observed == self.policy.long
@@ -248,8 +274,10 @@ class Monitor:
             base_now, base_active_now = db.execute(
                 'SELECT base_boundary, base_active FROM meta').fetchone()
             sealed_now = db.execute('SELECT boundary FROM settings').fetchone()[0]
-            if base_now != base or sealed_now != sealed:
+            if base_now > base or sealed_now != sealed:
                 raise ValueError('monitor changed while the report was read')
+            if any(observed[index] < base_now for index in range(0, len(observed), 3)):
+                raise ValueError('observation is outside the correctable range')
             if db.execute('SELECT COUNT(*) FROM history').fetchone()[0] > _MAX_HISTORY:
                 raise ValueError('correction range has too many boundaries')
             sealed_count = db.execute(
@@ -267,6 +295,149 @@ class Monitor:
             self._recompute(db, base_active_now)
             db.execute('INSERT INTO reports VALUES (?,?)', (report_id, count))
         return count
+
+    @staticmethod
+    def _checked_tick(value, label):
+        if type(value) is not int or not 0 <= value < 2**63:
+            raise ValueError('invalid ' + label)
+        return value
+
+    def _retire(self, db, floor):
+        """Deactivate ordinary raw buckets earlier than ``floor``.
+
+        Cases read their own captured snapshot, so retired raw content is never
+        needed again and its pages may be reused.
+        """
+        db.execute('DELETE FROM buckets WHERE tick<?', (floor,))
+
+    def compact(self, boundary):
+        """Advance the retention anchor and retire ordinary raw buckets.
+
+        ``boundary`` must be an evaluated, still-correctable boundary. Returns
+        the earliest tick a new case can capture (``boundary - policy.long``).
+        Re-submitting the latest successful anchor returns the same floor and
+        only reclaims content made unreferenced by released cases.
+        """
+        self._checked_tick(boundary, 'retention boundary')
+        with self._db(write=True) as db:
+            anchor_boundary, anchor_floor, committed = db.execute(
+                'SELECT boundary, floor, committed FROM anchor').fetchone()
+            if committed and boundary == anchor_boundary:
+                self._retire(db, anchor_floor)
+                return anchor_floor
+            if committed and boundary < anchor_boundary:
+                raise ValueError('retention anchor is already superseded')
+            sealed = db.execute('SELECT boundary FROM settings').fetchone()[0]
+            evaluated = db.execute(
+                'SELECT 1 FROM history WHERE boundary=?', (boundary,)).fetchone()
+            if evaluated is None and boundary != sealed:
+                raise ValueError('retention anchor was never evaluated')
+            base, base_active = db.execute(
+                'SELECT base_boundary, base_active FROM meta').fetchone()
+            if boundary < base:
+                raise ValueError('retention anchor is already superseded')
+
+            # Activity at the anchor is the result of the current corrected
+            # history (the fixed prefix plus correction transitions).
+            active = bool(base_active)
+            frozen = []
+            for prior_boundary, action in db.execute(
+                    'SELECT boundary, action FROM expected WHERE boundary<=? '
+                    'ORDER BY boundary', (boundary,)):
+                active = action == 'open'
+                frozen.append((prior_boundary, action))
+
+            # Freeze the corrected transitions at and before the anchor, and
+            # continue the correction history from the anchor's activity bit.
+            db.execute('DELETE FROM prefix')
+            db.executemany('INSERT INTO prefix VALUES (?,?)', frozen)
+            db.execute('UPDATE meta SET base_boundary=?, base_active=? WHERE id=1',
+                       (boundary, int(active)))
+            self._recompute(db, int(active))
+
+            floor = boundary - self.policy.long
+            db.execute('UPDATE anchor SET boundary=?, active=?, floor=?, committed=1 WHERE id=1',
+                       (boundary, int(active), floor))
+            self._retire(db, floor)
+            return floor
+
+    def capture(self, start, stop):
+        """Snapshot raw buckets for ``[start, stop)`` and return a case id."""
+        self._checked_tick(start, 'case start')
+        self._checked_tick(stop, 'case stop')
+        if not start < stop or stop - start > _MAX_CAPTURE_SPAN:
+            raise ValueError('invalid case interval')
+        with self._db(write=True) as db:
+            sealed = db.execute('SELECT boundary FROM settings').fetchone()[0]
+            if sealed < 0:
+                raise ValueError('monitor has no sealed interval')
+            if stop > sealed:
+                raise ValueError('case interval is not sealed')
+            anchor_boundary, anchor_floor, committed = db.execute(
+                'SELECT boundary, floor, committed FROM anchor').fetchone()
+            if committed and start < anchor_floor:
+                raise ValueError('case interval has been retired')
+            if db.execute('SELECT COUNT(*) FROM cases WHERE released=0').fetchone()[0] \
+                    >= _MAX_CAPTURES:
+                raise ValueError('too many resident cases')
+            case_id = db.execute('SELECT next_id FROM captures').fetchone()[0]
+            if case_id >= 2**63:
+                raise ValueError('case ids are exhausted')
+            db.execute('UPDATE captures SET next_id=? WHERE id=1', (case_id + 1,))
+            db.execute('INSERT INTO cases VALUES (?,?,?,0)', (case_id, start, stop))
+            db.executemany(
+                'INSERT INTO case_rows VALUES (?,?,?,?)',
+                ((case_id, tick, requests, errors) for tick, requests, errors in
+                 db.execute('SELECT tick, requests, errors FROM buckets '
+                            'WHERE tick>=? AND tick<?', (start, stop)))
+            )
+        return case_id
+
+    def evidence_page(self, case_id, start, limit=128):
+        """Return ``(next_start, rows)`` from a case without consuming progress."""
+        self._checked_tick(case_id, 'case id')
+        self._checked_tick(start, 'page start')
+        if type(limit) is not int or not 1 <= limit <= _MAX_EVIDENCE_PAGE:
+            raise ValueError('invalid page limit')
+        with self._db() as db:
+            row = db.execute('SELECT start, stop, released FROM cases WHERE case_id=?',
+                             (case_id,)).fetchone()
+            if row is None:
+                raise ValueError('unknown case')
+            case_start, case_stop, released = row
+            if released:
+                raise ValueError('case was released')
+            if not case_start <= start <= case_stop:
+                raise ValueError('page start is outside the case')
+            if start == case_stop:
+                return None, ()
+            end = min(start + limit, case_stop)
+            stored = dict((tick, (request_count, error_count)) for tick, request_count, error_count
+                          in db.execute('SELECT tick, requests, errors FROM case_rows '
+                                        'WHERE case_id=? AND tick>=? AND tick<?',
+                                        (case_id, start, end)))
+            rows = []
+            for tick in range(start, end):
+                if tick in stored:
+                    requests, errors = stored[tick]
+                    rows.append((tick, int(requests), int(errors)))
+                else:
+                    rows.append((tick, None, None))
+            return (end if end < case_stop else None), tuple(rows)
+
+    def release_capture(self, case_id):
+        """Release a case; repeating the release of a created id is harmless."""
+        self._checked_tick(case_id, 'case id')
+        with self._db(write=True) as db:
+            row = db.execute('SELECT released FROM cases WHERE case_id=?',
+                             (case_id,)).fetchone()
+            if row is None:
+                raise ValueError('unknown case')
+            if row[0]:
+                return None
+            db.execute('UPDATE cases SET released=1 WHERE case_id=?', (case_id,))
+            db.execute('DELETE FROM case_rows WHERE case_id=?', (case_id,))
+        return None
 
     def poll(self, consumer, limit=32):
         self._checked_name(consumer, 'consumer')
