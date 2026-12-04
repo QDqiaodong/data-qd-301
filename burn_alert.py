@@ -1,14 +1,22 @@
 """Evaluate a dual-window availability budget from sealed observation buckets."""
+import os
 import sqlite3
 from array import array
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 
 _NAME_CHARS = frozenset('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-')
 _MAX_REPORT_ROWS = 65_536
 _MAX_HISTORY = 65_536
 _MAX_SEALED_BUCKETS = 262_144
 _MAX_CONSUMERS = 32
+_MAX_TARGETS = 16
+_MAX_CLAIMS = 8
+_MAX_ACTIVE_CHANGES = 64
+_MAX_GRANTED_IDS = 4096
+_MAX_RELEASE_LONG = 4096
+_EVIDENCE_ROUNDS = 8
 
 
 @dataclass(frozen=True)
@@ -52,7 +60,7 @@ class Monitor:
             if db.execute('SELECT policy FROM settings').fetchone() != (identity,):
                 raise ValueError('policy differs from existing monitor')
             db.execute('CREATE TABLE IF NOT EXISTS buckets (tick INTEGER PRIMARY KEY, '
-                       'requests INTEGER NOT NULL, errors INTEGER NOT NULL)')
+                       'requests TEXT NOT NULL, errors TEXT NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS transitions (boundary INTEGER PRIMARY KEY, '
                        'action TEXT NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS reports (report_id TEXT PRIMARY KEY, '
@@ -106,14 +114,15 @@ class Monitor:
             if tick < db.execute('SELECT boundary FROM settings').fetchone()[0]:
                 raise ValueError('observation interval is sealed')
             db.execute('INSERT INTO buckets VALUES (?,?,?) ON CONFLICT(tick) DO UPDATE SET '
-                       'requests=excluded.requests, errors=excluded.errors', (tick, requests, errors))
+                       'requests=excluded.requests, errors=excluded.errors',
+                       (tick, str(requests), str(errors)))
 
     def _window(self, db, boundary, width):
         requests = errors = observed = 0
         for total, bad in db.execute('SELECT requests, errors FROM buckets WHERE tick>=? AND tick<?',
                                      (boundary - width, boundary)):
-            requests += total
-            errors += bad
+            requests += int(total)
+            errors += int(bad)
             observed += 1
         return Window(errors, requests, observed)
 
@@ -167,6 +176,33 @@ class Monitor:
                 db.execute('INSERT INTO history VALUES (?)', (boundary,))
             db.execute('UPDATE settings SET boundary=?, active=? WHERE id=1', (boundary, int(active)))
             return Assessment(short, long, status, bool(active), action)
+
+    def _evidence(self, db):
+        """Read-only evidence for the latest committed evaluation boundary."""
+        boundary = db.execute('SELECT boundary FROM settings').fetchone()[0]
+        if boundary < 0:
+            return None, None, None, 'unknown'
+        short = self._window(db, boundary, self.policy.short)
+        long = self._window(db, boundary, self.policy.long)
+        sufficient = (long.observed == self.policy.long
+                      and min(short.requests, long.requests) >= self.policy.minimum_requests)
+        if not sufficient:
+            status = 'unknown'
+        else:
+            limit = self.policy.error_budget_ppm * self.policy.multiplier
+            burning = all(w.errors * 1_000_000 >= limit * w.requests for w in (short, long))
+            status = 'burning' if burning else 'healthy'
+        return boundary, short, long, status
+
+    def release_evidence(self):
+        """Return ``(boundary, short, long, status)`` for the last evaluation.
+
+        Reads only committed data: no evaluation, sealing move or notification is
+        created. The status is the evidence at the boundary, so it can be
+        ``healthy``/``burning`` while the retained alert flag is still active.
+        """
+        with self._db() as db:
+            return self._evidence(db)
 
     def transitions(self, after=-1):
         with self._db() as db:
@@ -224,7 +260,7 @@ class Monitor:
             try:
                 db.executemany(
                     'INSERT INTO buckets VALUES (?,?,?)',
-                    ((observed[i], observed[i + 1], observed[i + 2])
+                    ((observed[i], str(observed[i + 1]), str(observed[i + 2]))
                      for i in range(0, len(observed), 3)))
             except sqlite3.IntegrityError:
                 raise ValueError('bucket is already present or repeated') from None
@@ -291,4 +327,223 @@ class Monitor:
                         db.execute('DELETE FROM confirmed WHERE consumer=? AND boundary=? AND action=?',
                                    (consumer, boundary, action))
                 db.execute('DELETE FROM batches WHERE consumer=? AND token=?', (consumer, token))
+        return None
+
+
+class _GateBusy(Exception):
+    """A lock or evidence conflict made the decision impossible to complete."""
+
+
+def _check_token(value, label):
+    if type(value) is not str or not 1 <= len(value) <= 32 \
+            or any(char not in _NAME_CHARS for char in value):
+        raise ValueError('invalid ' + label)
+    return value
+
+
+def _check_int63(value, label):
+    if type(value) is not int or not 0 <= value < 2**63:
+        raise ValueError('invalid ' + label)
+    return value
+
+
+class ReleaseGate:
+    """Local release gate over one to sixteen independent monitor targets."""
+
+    def __init__(self, path, sources):
+        if not isinstance(sources, dict) or not 1 <= len(sources) <= _MAX_TARGETS:
+            raise ValueError('invalid release targets')
+        ordered = []
+        for name, monitor in sources.items():
+            _check_token(name, 'target name')
+            if type(monitor) is not Monitor:
+                raise ValueError('invalid monitor for target ' + name)
+            if type(monitor.policy.long) is not int or monitor.policy.long > _MAX_RELEASE_LONG:
+                raise ValueError('policy window is too wide for release gating')
+            ordered.append((name, os.path.realpath(os.path.abspath(str(monitor.path))),
+                            repr(monitor.policy)))
+        if len({row[1] for row in ordered}) != len(ordered):
+            raise ValueError('each monitor database may back only one target')
+        gate_path = os.path.realpath(os.path.abspath(os.fspath(path)))
+        if any(gate_path == row[1] for row in ordered):
+            raise ValueError('release database must differ from monitor databases')
+        self.path = gate_path
+        self._targets = tuple(row[0] for row in ordered)
+        self._monitors = dict(sources)
+        with self._connect(timeout=2) as db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('CREATE TABLE IF NOT EXISTS targets (name TEXT PRIMARY KEY, '
+                       'monitor_path TEXT NOT NULL, policy TEXT NOT NULL)')
+            existing = tuple(db.execute('SELECT name, monitor_path, policy FROM targets'))
+            if existing:
+                if ({row[0] for row in existing} != {row[0] for row in ordered}
+                        or {row[0]: row[1:] for row in existing}
+                        != {row[0]: row[1:] for row in ordered}):
+                    raise ValueError('target identity or policy differs from existing gate')
+            else:
+                db.executemany('INSERT INTO targets VALUES (?,?,?)', ordered)
+            db.execute('CREATE TABLE IF NOT EXISTS changes (change_id TEXT PRIMARY KEY, '
+                       'boundary INTEGER NOT NULL, finished INTEGER NOT NULL)')
+            # Counts are stored as text: individual claims fit int63, but the sum
+            # of parallel occupancy may exceed SQLite's signed 64-bit range while
+            # the admission math must stay exact Python-integer arithmetic.
+            db.execute('CREATE TABLE IF NOT EXISTS claims (change_id TEXT NOT NULL, '
+                       'target TEXT NOT NULL, extra_errors TEXT NOT NULL, '
+                       'PRIMARY KEY(change_id, target))')
+
+    @contextmanager
+    def _connect(self, *, timeout=0):
+        db = sqlite3.connect(self.path, timeout=timeout)
+        try:
+            db.execute('PRAGMA journal_mode=WAL')
+        except sqlite3.OperationalError as error:
+            db.close()
+            if self._is_locked(error):
+                raise _GateBusy()
+            raise
+        try:
+            yield db
+        except Exception:
+            db.rollback()
+            db.close()
+            raise
+        db.commit()
+        db.close()
+
+    @staticmethod
+    def _is_locked(error):
+        return isinstance(error, sqlite3.OperationalError) and \
+            ('locked' in str(error).lower() or 'busy' in str(error).lower())
+
+    def _read_only(self, monitor):
+        uri = Path(os.path.realpath(os.path.abspath(os.fspath(monitor.path)))).as_uri()
+        return sqlite3.connect(uri + '?mode=ro', uri=True, timeout=0)
+
+    def _observe(self, name, db):
+        """Observation seam: a target snapshot has just been read on ``db``."""
+
+    def _snapshot_round(self, names):
+        connections = []
+        try:
+            first = {}
+            for name in names:
+                monitor = self._monitors[name]
+                reader = self._read_only(monitor)
+                connections.append(reader)
+                reader.execute('BEGIN')
+                version = reader.execute('PRAGMA data_version').fetchone()[0]
+                boundary, short, long, status = monitor._evidence(reader)
+                first[name] = (version, boundary, short, long, status)
+                self._observe(name, reader)
+            # Confirmation phase: every confirmation begins only after every first
+            # read finished, so equal versions prove a common committed instant.
+            for name, reader in zip(names, connections):
+                reader.execute('COMMIT')
+                reader.execute('BEGIN')
+                version = reader.execute('PRAGMA data_version').fetchone()[0]
+                boundary, short, long, status = self._monitors[name]._evidence(reader)
+                if (version, boundary, short, long, status) != first[name]:
+                    return None
+            return {name: first[name][1:] for name in names}
+        finally:
+            for reader in connections:
+                reader.rollback()
+                reader.close()
+
+    def _gather_evidence(self, names):
+        for _ in range(_EVIDENCE_ROUNDS):
+            try:
+                evidence = self._snapshot_round(names)
+            except sqlite3.OperationalError as error:
+                if self._is_locked(error):
+                    raise _GateBusy()
+                raise
+            if evidence is not None:
+                return evidence
+        raise _GateBusy()
+
+    def begin(self, change_id, boundary, claims):
+        _check_token(change_id, 'change id')
+        _check_int63(boundary, 'boundary')
+        if not isinstance(claims, dict) or not 1 <= len(claims) <= _MAX_CLAIMS:
+            raise ValueError('invalid release claims')
+        normalized = {}
+        for name, extra in claims.items():
+            if name not in self._monitors:
+                raise ValueError('unknown release target')
+            if type(extra) is not int or not 1 <= extra < 2**63:
+                raise ValueError('invalid claimed error count')
+            normalized[name] = extra
+        try:
+            with self._connect() as db:
+                try:
+                    db.execute('BEGIN IMMEDIATE')
+                except sqlite3.OperationalError as error:
+                    if self._is_locked(error):
+                        raise _GateBusy()
+                    raise
+                existing = db.execute(
+                    'SELECT boundary, finished FROM changes WHERE change_id=?',
+                    (change_id,)).fetchone()
+                if existing is not None:
+                    prior_boundary, finished = existing
+                    prior = {name: int(value) for name, value in db.execute(
+                        'SELECT target, extra_errors FROM claims WHERE change_id=?',
+                        (change_id,))}
+                    if prior_boundary != boundary or prior != normalized:
+                        raise ValueError('change id was already granted another request')
+                    if finished:
+                        return ('finished', ())
+                    return ('granted', ())
+                active_count = db.execute(
+                    'SELECT COUNT(*) FROM changes WHERE finished=0').fetchone()[0]
+                granted_count = db.execute('SELECT COUNT(*) FROM changes').fetchone()[0]
+                if active_count >= _MAX_ACTIVE_CHANGES or granted_count >= _MAX_GRANTED_IDS:
+                    return ('capacity', ())
+                names = sorted(normalized)
+                evidence = self._gather_evidence(names)
+                occupied = {name: 0 for name in names}
+                for value, name in db.execute(
+                        'SELECT c.extra_errors, c.target FROM claims c '
+                        'JOIN changes h ON h.change_id=c.change_id '
+                        'WHERE h.finished=0 AND c.target IN (%s)'
+                        % ','.join('?' for _ in names), names):
+                    occupied[name] += int(value)
+                blocked = []
+                for name in names:
+                    evidence_boundary, short, long, status = evidence[name]
+                    if evidence_boundary != boundary:
+                        blocked.append((name, 'stale'))
+                        continue
+                    if status != 'healthy':
+                        blocked.append((name, status))
+                        continue
+                    policy = self._monitors[name].policy
+                    limit = policy.error_budget_ppm * policy.multiplier
+                    projected = short.errors + occupied[name] + normalized[name]
+                    if projected * 1_000_000 >= limit * short.requests:
+                        blocked.append((name, 'short_budget'))
+                        continue
+                    projected = long.errors + occupied[name] + normalized[name]
+                    if projected * 1_000_000 >= limit * long.requests:
+                        blocked.append((name, 'long_budget'))
+                if blocked:
+                    return ('blocked', tuple(blocked))
+                db.execute('INSERT INTO changes VALUES (?, ?, 0)', (change_id, boundary))
+                db.executemany('INSERT INTO claims VALUES (?,?,?)',
+                               ((change_id, name, str(normalized[name])) for name in names))
+                return ('granted', ())
+        except _GateBusy:
+            return ('busy', ())
+
+    def finish(self, change_id):
+        _check_token(change_id, 'change id')
+        with self._connect(timeout=2) as db:
+            db.execute('BEGIN IMMEDIATE')
+            existing = db.execute(
+                'SELECT 1 FROM changes WHERE change_id=?', (change_id,)).fetchone()
+            if existing is None:
+                raise ValueError('unknown change id')
+            db.execute('UPDATE changes SET finished=1 WHERE change_id=? AND finished=0',
+                       (change_id,))
         return None

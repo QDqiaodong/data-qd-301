@@ -44,6 +44,40 @@ backfill retried: added=1; boundary=5 burning active=True; audit=(1, (('add', 4,
 Reopen the same database to keep evaluating and reconciling; batches, acknowledgements and receipts are durable. SQLite serializes writers, so a caller driving `record`/`evaluate`/`backfill` serially can let `poll`/`ack` run concurrently while a report source stalls.
 
 
+## Multi-target release admission
+
+`Monitor.release_evidence()` reads one committed version and returns `(boundary, short, long, status)` for the most recently evaluated boundary. The status is `healthy`, `burning` or `unknown` (`unknown` before the first evaluation, with `None` windows and boundary). It never creates an evaluation, moves the sealing boundary or emits notifications; the status describes the evidence at the boundary even when the retained alert flag is still active.
+
+`ReleaseGate(path, sources)` opens a separate durable release database over 1–16 named targets, each backed by an open `Monitor` on a distinct database path. Target names, monitor paths and policies are fixed on first open; reopening with a different mapping order is fine, but a changed identity or policy raises `ValueError`. Gate policies accept `long` up to 4096. Target names and `change_id` values are case-sensitive 1–32 character ASCII letters, digits, `_` or `-`.
+
+`begin(change_id, boundary, claims)` checks 1–8 configured targets. For each target it keeps the first failure reason in this order: `stale` when the evidence boundary differs, the evidence status (`unknown`/`burning`) when it is not `healthy`, then `short_budget` and `long_budget` when `(errors + occupancy of active changes + this claim) * 1_000_000` reaches or exceeds `error_budget_ppm * multiplier * requests`. Equality is insufficient and all arithmetic uses exact Python integers. A grant atomically reserves every target; a `blocked` result reserves nothing and lists only failing targets sorted by name. `capacity` is returned when the 64 active-change or 4096 granted-ID limit is reached. An identical retry of an active ID returns `granted` without re-reading metrics or re-billing, and the same ID after `finish` returns `finished`; changing a granted ID's boundary or claims raises `ValueError`. `finish(change_id)` releases all of that change's reservations (repeating it is harmless; an unknown ID raises `ValueError`).
+
+Admission is serialized through the release-database write lock, and evidence from every target is confirmed against one common committed instant, so two controllers can never spend the same headroom and evidence read at different times can never be stitched into one admission. A conflicting write lock or evidence movement yields `('busy', ())` without waiting or reserving anything; other database errors propagate.
+
+```python
+from burn_alert import Monitor, Policy, ReleaseGate
+
+policy = Policy(short=2, long=4, error_budget_ppm=10_000, multiplier=3)
+blue = Monitor('blue.db', policy)      # already evaluated and healthy
+gate = ReleaseGate('release.db', {'blue': blue})
+
+decision, detail = gate.begin('change-7', blue.release_evidence()[0], {'blue': 3})
+if decision == 'granted':
+    start_the_change()                 # controller runs the change outside this library
+    gate.finish('change-7')            # only after it stops affecting traffic
+elif decision == 'blocked':
+    for target, reason in detail:      # reason: stale/unknown/burning/short_budget/long_budget
+        back_off(target, reason)
+elif decision == 'busy':
+    schedule_retry()                   # no partial occupancy; the same change_id may retry
+elif decision == 'capacity':
+    wait_for_active_changes_to_finish()
+# An identical begin() while active is an idempotent grant; after finish() it is 'finished'.
+```
+
+Run the temporary-database walkthrough with `python3 -B release_demo.py`. It prints granted, idempotent retry, finished, blocked, busy-after-unlock and released-headroom decisions.
+
+
 ## Run locally
 
 Python 3.9+ with SQLite 3.24+ and the standard library. The demos use synthetic observations in a temporary database.
@@ -54,6 +88,7 @@ python3 -m venv .venv
 .venv/bin/python -B -m unittest -v
 .venv/bin/python -B demo.py
 .venv/bin/python -B backfill_demo.py
+.venv/bin/python -B release_demo.py
 ```
 
 Expected demonstration output
