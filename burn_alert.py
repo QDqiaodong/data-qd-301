@@ -718,3 +718,310 @@ class ReleaseGate:
             db.execute('UPDATE changes SET finished=1 WHERE change_id=? AND finished=0',
                        (change_id,))
         return None
+
+
+_MAX_HANDOFF_LONG = 4096
+_MAX_HANDOFF_IDS = 64
+_MIN_REPLAY_ROWS = 3
+_MAX_REPLAY_ROWS = 8192
+
+
+class CollectorHandoff:
+    """Serialize two collectors' views of one monitor across a clock offset."""
+
+    def __init__(self, monitor, primary, standby):
+        if type(monitor) is not Monitor:
+            raise ValueError('invalid handoff monitor')
+        if type(monitor.policy.long) is not int or monitor.policy.long > _MAX_HANDOFF_LONG:
+            raise ValueError('policy window is too wide for collector handoff')
+        primary = _check_token(primary, 'primary collector')
+        standby = _check_token(standby, 'standby collector')
+        if primary == standby:
+            raise ValueError('collector names must differ')
+        self.monitor = monitor
+        self.primary = primary
+        self.standby = standby
+        with monitor._db(write=True) as db:
+            db.execute('CREATE TABLE IF NOT EXISTS handoff ('
+                       'id INTEGER PRIMARY KEY CHECK(id=1), '
+                       'primary_name TEXT NOT NULL, standby_name TEXT NOT NULL, '
+                       'owner TEXT NOT NULL, '
+                       'offset_lo INTEGER, offset_hi INTEGER, switched INTEGER NOT NULL)')
+            db.execute('INSERT OR IGNORE INTO handoff VALUES (1,?,?,?,NULL,NULL,0)',
+                       (primary, standby, primary))
+            row = db.execute('SELECT primary_name, standby_name FROM handoff').fetchone()
+            if row != (primary, standby):
+                raise ValueError('collector names differ from existing handoff')
+            db.execute('CREATE TABLE IF NOT EXISTS handoff_evidence ('
+                       'local_tick INTEGER NOT NULL, earliest INTEGER NOT NULL, '
+                       'latest INTEGER NOT NULL, PRIMARY KEY(local_tick, earliest, latest))')
+            db.execute('CREATE TABLE IF NOT EXISTS handoff_ids ('
+                       'replay_id TEXT PRIMARY KEY, boundary INTEGER NOT NULL, '
+                       'count INTEGER NOT NULL, offset INTEGER NOT NULL, '
+                       'state TEXT NOT NULL, result TEXT, detail TEXT, '
+                       'final_ack INTEGER NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS handoff_rows ('
+                       'replay_id TEXT NOT NULL, idx INTEGER NOT NULL, '
+                       'local_tick INTEGER NOT NULL, requests INTEGER NOT NULL, '
+                       'errors INTEGER NOT NULL, PRIMARY KEY(replay_id, idx))')
+
+    def clock_range(self):
+        """Return ``(lo, hi)`` allowed monitor-minus-local offsets, or ``None``."""
+        with self.monitor._db() as db:
+            row = db.execute('SELECT offset_lo, offset_hi FROM handoff').fetchone()
+        if row is None or row[0] is None:
+            return None
+        return int(row[0]), int(row[1])
+
+    def _range_on(self, db, local_tick, earliest, latest):
+        lo = earliest - local_tick
+        hi = latest - local_tick
+        prior_lo, prior_hi = db.execute(
+            'SELECT offset_lo, offset_hi FROM handoff').fetchone()
+        if prior_lo is not None:
+            lo = max(lo, prior_lo)
+            hi = min(hi, prior_hi)
+        if lo > hi:
+            raise ValueError('calibration evidence conflicts with accepted range')
+        return lo, hi
+
+    def calibrate(self, local_tick, earliest, latest):
+        """Record one evidence interval and return the common offset range."""
+        values = (local_tick, earliest, latest)
+        if any(type(value) is not int or not 0 <= value < 2**63 for value in values) \
+                or earliest > latest:
+            raise ValueError('invalid calibration evidence')
+        with self.monitor._db(write=True) as db:
+            lo, hi = self._range_on(db, local_tick, earliest, latest)
+            db.execute('INSERT OR IGNORE INTO handoff_evidence VALUES (?,?,?)', values)
+            db.execute('UPDATE handoff SET offset_lo=?, offset_hi=? WHERE id=1', (lo, hi))
+        return lo, hi
+
+    def owner(self):
+        with self.monitor._db() as db:
+            return db.execute('SELECT owner FROM handoff').fetchone()[0]
+
+    def record(self, source, local_tick, requests, errors):
+        """Translate a collector-local observation and commit it as-is."""
+        if type(source) is not str:
+            raise ValueError('invalid observation source')
+        if (any(type(v) is not int for v in (local_tick, requests, errors))
+                or not 0 <= local_tick < 2**63
+                or not 0 <= errors <= requests < 2**63):
+            raise ValueError('invalid observation bucket')
+        with self.monitor._db(write=True) as db:
+            owner = db.execute('SELECT owner FROM handoff').fetchone()[0]
+            if source != owner:
+                raise ValueError('collector does not own the write path')
+            if source == self.standby:
+                lo, hi = db.execute(
+                    'SELECT offset_lo, offset_hi FROM handoff').fetchone()
+                if lo is None or lo != hi:
+                    raise ValueError('standby clock is not calibrated')
+                offset = int(lo)
+            else:
+                offset = 0
+            tick = local_tick + offset
+            if not 0 <= tick < 2**63:
+                raise ValueError('translated tick is out of range')
+            sealed = db.execute('SELECT boundary FROM settings').fetchone()[0]
+            if tick < sealed:
+                raise ValueError('observation interval is sealed')
+            db.execute('INSERT INTO buckets VALUES (?,?,?) ON CONFLICT(tick) DO UPDATE SET '
+                       'requests=excluded.requests, errors=excluded.errors',
+                       (tick, str(requests), str(errors)))
+        return None
+
+    @staticmethod
+    def _replay_row(value):
+        try:
+            local_tick, requests, errors = value
+        except (TypeError, ValueError):
+            return None
+        if (any(type(v) is not int for v in (local_tick, requests, errors))
+                or not 0 <= local_tick < 2**63
+                or not 0 <= errors <= requests < 2**63):
+            return None
+        return local_tick, requests, errors
+
+    @staticmethod
+    def _stored_result(result, detail):
+        return result, (int(detail) if detail not in (None, '') else None)
+
+    def _validate_clock(self, offset, staged, invalid_idx, count):
+        """Return the first invalid replay index, or ``None``."""
+        first_bad = None
+        previous = None
+        for index, local_tick, _, _ in staged:
+            tick = local_tick + offset
+            if not 0 <= tick < 2**63 or (index and tick != previous + 1):
+                first_bad = index
+                break
+            previous = tick
+        if invalid_idx is not None and (first_bad is None or invalid_idx < first_bad):
+            return invalid_idx
+        if first_bad is not None:
+            return first_bad
+        if len(staged) == count and previous is not None and previous >= 2**63 - 1:
+            return count - 1
+        return None
+
+    def _decide(self, db, boundary, offset, staged, invalid_idx):
+        """Apply the ordered switch checks inside one committed write txn."""
+        actual = db.execute('SELECT boundary FROM settings').fetchone()[0]
+        actual = int(actual) if actual >= 0 else None
+        if actual != boundary:
+            return ('stale', actual), None
+        if not staged:
+            return ('invalid_replay', 0), None
+
+        invalid = self._validate_clock(offset, staged, invalid_idx, len(staged))
+        if invalid is not None:
+            return ('invalid_replay', invalid), None
+
+        rows = [(local_tick + offset, requests, errors)
+                for _, local_tick, requests, errors in staged]
+        first_tick = rows[0][0]
+        last_tick = rows[-1][0]
+        if first_tick > boundary - 2 or last_tick < boundary:
+            return ('coverage', None), None
+
+        replay = {tick: (requests, errors) for tick, requests, errors in rows}
+        for tick in (boundary - 2, boundary - 1):
+            online = db.execute('SELECT requests, errors FROM buckets WHERE tick=?',
+                                (tick,)).fetchone()
+            if online is None:
+                return ('missing', tick), None
+            if (int(online[0]), int(online[1])) != replay[tick]:
+                return ('mismatch', tick), None
+
+        for tick, requests, errors in db.execute(
+                'SELECT tick, requests, errors FROM buckets WHERE tick>=? ORDER BY tick',
+                (boundary,)):
+            tick = int(tick)
+            if tick > last_tick:
+                return ('behind', tick), None
+            if (int(requests), int(errors)) != replay[tick]:
+                return ('mismatch', tick), None
+
+        for tick, requests, errors in rows:
+            if tick < boundary:
+                continue
+            if db.execute('SELECT 1 FROM buckets WHERE tick=?', (tick,)).fetchone() is None:
+                db.execute('INSERT INTO buckets VALUES (?,?,?)',
+                           (tick, str(requests), str(errors)))
+        db.execute('UPDATE handoff SET owner=?, switched=1 WHERE id=1', (self.standby,))
+        return ('switched', boundary), self.standby
+
+    def switch(self, boundary, replay_id, replay, count):
+        """Attempt to hand write ownership to the standby collector."""
+        if (type(boundary) is not int or not max(2, self.monitor.policy.long) <= boundary < 2**63
+                or type(count) is not int or not _MIN_REPLAY_ROWS <= count <= _MAX_REPLAY_ROWS):
+            raise ValueError('invalid switch request')
+        replay_id = _check_token(replay_id, 'replay id')
+        if not callable(getattr(replay, 'read', None)) \
+                or not callable(getattr(replay, 'ack', None)):
+            raise ValueError('invalid replay callbacks')
+
+        with self.monitor._db(write=True) as db:
+            lo, hi = db.execute('SELECT offset_lo, offset_hi FROM handoff').fetchone()
+            existing = db.execute(
+                'SELECT boundary, count, offset, state, result, detail, final_ack '
+                'FROM handoff_ids WHERE replay_id=?', (replay_id,)).fetchone()
+            if existing is not None:
+                stored_boundary, stored_count, offset, state, result, detail, final_ack = existing
+                if stored_boundary != boundary or stored_count != count:
+                    raise ValueError('replay id was already started with other parameters')
+                offset = int(offset)
+                if state == 'done':
+                    start = None
+                    outcome = self._stored_result(result, detail)
+                else:
+                    start = db.execute(
+                        'SELECT COUNT(*) FROM handoff_rows WHERE replay_id=?',
+                        (replay_id,)).fetchone()[0]
+                    outcome = None
+                done_ack = int(final_ack)
+            else:
+                if lo is None or lo != hi:
+                    return ('uncalibrated', None)
+                switched = db.execute('SELECT switched FROM handoff').fetchone()[0]
+                if switched:
+                    return ('already_switched', None)
+                if db.execute("SELECT 1 FROM handoff_ids WHERE state='started' LIMIT 1").fetchone():
+                    return ('pending', None)
+                if db.execute("SELECT COUNT(*) FROM handoff_ids WHERE state='done'").fetchone()[0] \
+                        >= _MAX_HANDOFF_IDS:
+                    return ('capacity', None)
+                offset = int(lo)
+                db.execute('INSERT INTO handoff_ids VALUES (?,?,?,?,?,?,?,0)',
+                           (replay_id, boundary, count, offset, 'started', None, None))
+                start = 0
+                outcome = None
+                done_ack = 0
+
+        if outcome is not None:
+            if done_ack:
+                return outcome
+            replay.ack(count)
+            with self.monitor._db(write=True) as db:
+                db.execute('UPDATE handoff_ids SET final_ack=1 WHERE replay_id=?', (replay_id,))
+            return outcome
+
+        staged = []
+        invalid_idx = None
+        if start is not None:
+            with self.monitor._db() as db:
+                staged = [(int(index), int(local_tick), int(requests), int(errors))
+                          for index, local_tick, requests, errors in db.execute(
+                              'SELECT idx, local_tick, requests, errors FROM handoff_rows '
+                              'WHERE replay_id=? ORDER BY idx', (replay_id,))]
+        index = start if start is not None else 0
+        while index < count and invalid_idx is None:
+            try:
+                value = replay.read(index)
+            except OSError:
+                raise
+            parsed = self._replay_row(value)
+            if parsed is None:
+                invalid_idx = index
+                break
+            with self.monitor._db(write=True) as db:
+                db.execute('INSERT OR IGNORE INTO handoff_rows VALUES (?,?,?,?,?)',
+                           (replay_id, index) + parsed)
+            if index + 1 < count:
+                try:
+                    replay.ack(index + 1)
+                except OSError:
+                    raise
+            index += 1
+
+        with self.monitor._db(write=True) as db:
+            row = db.execute(
+                'SELECT state, result, detail, final_ack FROM handoff_ids WHERE replay_id=?',
+                (replay_id,)).fetchone()
+            state, result, detail, final_ack = row
+            if state == 'done':
+                outcome = self._stored_result(result, detail)
+                done_ack = int(final_ack)
+            else:
+                staged = [(int(i), int(local), int(requests), int(errors))
+                          for i, local, requests, errors in db.execute(
+                              'SELECT idx, local_tick, requests, errors FROM handoff_rows '
+                              'WHERE replay_id=? ORDER BY idx', (replay_id,))]
+                outcome, new_owner = self._decide(db, boundary, offset, staged, invalid_idx)
+                db.execute('UPDATE handoff_ids SET state=?, result=?, detail=?, final_ack=0 '
+                           'WHERE replay_id=?',
+                           ('done', outcome[0],
+                            '' if outcome[1] is None else str(outcome[1]), replay_id))
+                done_ack = 0
+
+        if outcome is not None and done_ack:
+            # Every row was confirmed with a commitless per-row ack, which a
+            # retry may skip; only a proven idempotent ack is repeated here.
+            return outcome
+        if outcome is not None:
+            replay.ack(count)
+            with self.monitor._db(write=True) as db:
+                db.execute('UPDATE handoff_ids SET final_ack=1 WHERE replay_id=?', (replay_id,))
+            return outcome

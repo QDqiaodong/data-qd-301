@@ -104,6 +104,59 @@ elif decision == 'capacity':
 Run the temporary-database walkthrough with `python3 -B release_demo.py`. It prints granted, idempotent retry, finished, blocked, busy-after-unlock and released-headroom decisions.
 
 
+## Collector handoff across clock scales
+
+`CollectorHandoff(monitor, primary, standby)` moves write ownership from an old collector to a new one while the monitor keeps its dual windows, sealing boundary and notification bookkeeping. `monitor` is an open `Monitor` with `policy.long <= 4096`. The two collector names differ and are fixed on first open; the first-named collector starts as owner. Names and `replay_id` values are case-sensitive 1–32 character ASCII letters, digits, `_` or `-`. All ticks and counts are non-boolean integers below `2**63` with `errors <= requests`.
+
+The old collector's scale is the monitor scale. The new collector's local tick is translated by one fixed offset, `monitor_tick = local_tick + offset`. `calibrate(local_tick, earliest, latest)` records that `local_tick` maps somewhere in the closed interval `[earliest, latest]` and returns the intersection of every accepted evidence: `(lo, hi)`, the smallest and largest allowed offset, with negative offsets permitted. `clock_range()` returns that intersection or `None` before any evidence. Evidence may arrive out of order; repeating an identical tuple is harmless, while a reversed interval or evidence that cannot coexist with the accepted range raises `ValueError` and leaves the accepted range intact. Calibration continues across reopen. Only a single-value range is sufficient for a switch.
+
+`owner()` returns the current write owner. `record(source, local_tick, requests, errors)` accepts only the current owner, translates its tick and commits it with `Monitor.record`'s contract, returning `None`; any other source raises `ValueError` even while its observations are still unsealed. `switch` is serialized with online `record`/`evaluate` and reads from other connections; the caller keeps `backfill` and `compact` outside the handoff calls.
+
+## Replay switch and staged confirmation
+
+`switch(boundary, replay_id, replay, count)` tries the handoff at monitor boundary `boundary >= max(2, policy.long)`. `count` is 3–8192. The upstream supplies `count` rows of `(local_tick, requests, errors)` at strictly increasing local ticks through `replay.read(index)` and confirms confirmed prefixes with `replay.ack(n)`; both callbacks may pause or raise `OSError`, and confirmed rows may be deleted permanently. Prechecks never read or confirm: `('uncalibrated', None)` until the clock range is unique (the same ID may continue after calibration), `('pending', None)` while another ID is unfinished, `('capacity', None)` past 64 completed IDs, and `('already_switched', None)` after a successful handoff.
+
+All decisions come from one committed monitor snapshot and report the first applicable result in order:
+
+- `('stale', actual)` when the latest evaluated boundary differs (`None` if never evaluated).
+- `('invalid_replay', index)` for a malformed row or a translated sequence that is not contiguous or falls outside `[0, 2**63)`.
+- `('coverage', None)` unless the replay covers `[boundary - 2, boundary)` and at least one successor bucket.
+- `('missing', tick)` for an absent pre-cut bucket, then `('mismatch', tick)` for unequal requests or errors, scanning from the earlier tick.
+- For every committed unsealed bucket at or after `boundary`: `('behind', tick)` if the replay does not cover it, otherwise `('mismatch', tick)` on a value difference.
+
+On success the replay buckets at and after `boundary` are merged once (equal existing buckets are not double-counted), the new owner and those online buckets take effect atomically, and the result is `('switched', boundary)`. The handoff itself writes no sealed bucket, runs no evaluation and opens no alert; the next `evaluate` uses the retained old buckets plus the merged ones. Every final result persists across reopen, the same ID and parameters resume to the same result without rereading a completed replay, and only a replay whose result is durable is fully confirmed with `ack(count)`; a failed full confirmation leaves the result in force so a retry only repeats the confirmation. Partial rows already confirmed or possibly confirmed are recoverable after a process exit, and a stalled callback never holds the online write/evaluate path.
+
+```python
+from burn_alert import Monitor, Policy, CollectorHandoff
+
+policy = Policy(short=1, long=2, error_budget_ppm=10_000, multiplier=2)
+monitor = Monitor('slo.db', policy)
+handoff = CollectorHandoff(monitor, 'old', 'new')
+handoff.calibrate(12, 2, 3)                  # (-10, -9): not unique yet
+handoff.calibrate(15, 4, 5)                  # (-10, -10): ready to switch
+result = handoff.switch(4, 'replay-1', upstream, 5)  # ('switched', 4)
+handoff.record('new', 15, 100, 8)            # local 15 -> monitor 5
+monitor.evaluate(6)                          # windows use the merged buckets
+```
+
+Run `python3 -B handoff_demo.py` for a temporary-database walkthrough of narrowing calibration, a mismatched cut, an upstream interruption, a full-batch acknowledgement that deletes then fails, and the reopened retry that never rereads the deleted rows. It prints:
+
+```text
+range after (12,2,3): (-10, -9)
+range after (15,4,5): (-10, -10)
+conflict rejected; range stays (-10, -10)
+cut with tick 13 error: ('mismatch', 3) | owner: primary
+interrupted: collector process exited after the first row | owner: primary
+deleted rows after interruption: [0]
+resume switched: ('switched', 4) | reads left: [] | owner: standby
+full ack failed after deletion: upstream deleted the batch and then failed
+after reopen owner: standby | boundary: 4
+retry after failed full ack: ('switched', 4) | rows left: []
+boundary 6: short=(8, 100, 1) long=(8, 200, 2) alert=True transition=open
+consumer: (1, (('add', 6, 'open'),)) | alert: burning
+```
+
+
 ## Run locally
 
 Python 3.9+ with SQLite 3.24+ and the standard library. The demos use synthetic observations in a temporary database.
@@ -116,6 +169,7 @@ python3 -m venv .venv
 .venv/bin/python -B backfill_demo.py
 .venv/bin/python -B release_demo.py
 .venv/bin/python -B retention_demo.py
+.venv/bin/python -B handoff_demo.py
 ```
 
 Expected demonstration output
