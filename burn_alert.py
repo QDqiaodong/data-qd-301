@@ -2,6 +2,7 @@
 import os
 import sqlite3
 from array import array
+from bisect import bisect_left
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,6 +11,8 @@ _NAME_CHARS = frozenset('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ012
 _MAX_REPORT_ROWS = 65_536
 _MAX_HISTORY = 65_536
 _MAX_SEALED_BUCKETS = 262_144
+_MAX_PROVISIONAL_SEGMENTS = 4_096
+_MAX_ADVANCE_WINDOW = 262_144
 _MAX_CONSUMERS = 32
 _MAX_TARGETS = 16
 _MAX_CLAIMS = 8
@@ -49,6 +52,56 @@ class Assessment:
     status: str
     active: bool
     transition: str = ''
+
+
+def _prefix_sums(buckets):
+    """Cumulative (requests, errors, observed) over sorted bucket ticks.
+
+    Totals may exceed SQLite's signed 64-bit range, so the cumulative
+    request/error columns fall back to Python integers on overflow; memory stays
+    compact for ordinary (fits-int64) cases.
+    """
+    ticks = array('q')
+    pnum = array('q')
+    pres = array('q')
+    perr = array('q')
+    total = errors = count = 0
+    for index, (tick, requests, bad) in enumerate(buckets):
+        total += int(requests)
+        errors += int(bad)
+        count += 1
+        ticks.append(int(tick))
+        pnum.append(count)
+        try:
+            pres.append(total)
+            perr.append(errors)
+        except OverflowError:
+            pres = list(pres)
+            perr = list(perr)
+            pres.append(total)
+            perr.append(errors)
+            for tick, requests, bad in buckets[index + 1:]:
+                total += int(requests)
+                errors += int(bad)
+                count += 1
+                ticks.append(int(tick))
+                pnum.append(count)
+                pres.append(total)
+                perr.append(errors)
+            break
+    return ticks, pres, perr, pnum
+
+
+def _window_sums(ticks, pres, perr, pnum, low, high):
+    """Return ``(requests, errors, observed)`` for ticks in ``[low, high)``."""
+    lo = bisect_left(ticks, low)
+    hi = bisect_left(ticks, high)
+    if lo >= hi:
+        return 0, 0, 0
+    requests = int(pres[hi - 1]) - (int(pres[lo - 1]) if lo else 0)
+    errors = int(perr[hi - 1]) - (int(perr[lo - 1]) if lo else 0)
+    observed = pnum[hi - 1] - (pnum[lo - 1] if lo else 0)
+    return requests, errors, observed
 
 
 class Monitor:
@@ -118,6 +171,11 @@ class Monitor:
             db.execute('CREATE TABLE IF NOT EXISTS case_rows (case_id INTEGER NOT NULL, '
                        'tick INTEGER NOT NULL, requests TEXT NOT NULL, errors TEXT NOT NULL, '
                        'PRIMARY KEY(case_id, tick))')
+            # Advance paths. ``adv_spans`` holds the contiguous ranges of integer
+            # boundaries that ``advance`` actually evaluated. One row per
+            # contiguous segment keeps a long empty gap free of per-tick rows.
+            db.execute('CREATE TABLE IF NOT EXISTS adv_spans (start INTEGER PRIMARY KEY, '
+                       'stop INTEGER NOT NULL)')
 
     @contextmanager
     def _db(self, *, write=False):
@@ -156,21 +214,82 @@ class Monitor:
     def _recompute(self, db, base_active):
         """Rebuild ``expected`` from the fixed prefix and the evaluated history."""
         base = db.execute('SELECT base_boundary FROM meta').fetchone()[0]
-        boundaries = [row[0] for row in
-                      db.execute('SELECT boundary FROM history ORDER BY boundary')]
+        points = self._tail_points(db, base)
+        if points is None:
+            # The whole retained tail is in the ordinary explicit bucket path.
+            boundaries = [row[0] for row in
+                          db.execute('SELECT boundary FROM history WHERE boundary>? '
+                                     'ORDER BY boundary', (base,))]
+        else:
+            boundaries = points
+        return self._rebuild(db, base, base_active, boundaries)
+
+    def _buckets_between(self, db, low, high):
+        return [(int(tick), int(requests), int(errors)) for tick, requests, errors
+                in db.execute('SELECT tick, requests, errors FROM buckets '
+                              'WHERE tick>=? AND tick<? ORDER BY tick', (low, high))]
+
+    def _candidate_points(self, db, low, high):
+        """Boundaries in ``[low, high]`` where a window's contents may change."""
+        short, long = self.policy.short, self.policy.long
+        candidates = set()
+        for (tick,) in db.execute('SELECT tick FROM buckets WHERE tick>=? AND tick<?',
+                                  (max(0, low - long - 1), high)):
+            tick = int(tick)
+            for point in (tick + 1, tick + short + 1, tick + long + 1):
+                if low <= point <= high:
+                    candidates.add(point)
+        return candidates
+
+    def _spans(self, db):
+        return [(int(start), int(stop))
+                for start, stop in db.execute('SELECT start, stop FROM adv_spans '
+                                              'ORDER BY start')]
+
+    def _tail_points(self, db, base):
+        """Boundaries to re-evaluate after the retention start, or ``None``.
+
+        ``None`` means no advance path has been committed, so the original
+        explicit history is authoritative. Once an advance exists, the tail is
+        every still-correctable explicit boundary, every change point inside an
+        advance span, and the latest sealed boundary. Points an advance merely
+        stepped over without a bucket change are not listed here; they are
+        evaluated through the span-changing points around them.
+        """
+        spans = self._spans(db)
+        if not spans:
+            return None
+        sealed = db.execute('SELECT boundary FROM settings').fetchone()[0]
+        points = {int(row[0]) for row in
+                  db.execute('SELECT boundary FROM history WHERE boundary>?', (base,))}
+        points.add(sealed)
+        for point in self._candidate_points(db, base + 1, sealed):
+            if self._in_span(spans, point):
+                points.add(point)
+        return sorted(points)
+
+    def _rebuild(self, db, base, base_active, boundaries):
+        boundaries = sorted(set(boundary for boundary in boundaries if boundary > base))
         transitions = []
         active = bool(base_active)
         limit = self.policy.error_budget_ppm * self.policy.multiplier
+        minimum = self.policy.minimum_requests
+        if boundaries:
+            rows = self._buckets_between(db, max(0, boundaries[0] - self.policy.long),
+                                         boundaries[-1])
+            ticks, pres, perr, pnum = _prefix_sums(rows)
+        else:
+            ticks = pres = perr = pnum = []
         for boundary in boundaries:
-            if boundary <= base:
-                continue  # corrections at and before the retention anchor are fixed
-            short = self._window(db, boundary, self.policy.short)
-            long = self._window(db, boundary, self.policy.long)
-            sufficient = (long.observed == self.policy.long
-                          and min(short.requests, long.requests) >= self.policy.minimum_requests)
+            s_req, s_err, s_num = _window_sums(ticks, pres, perr, pnum,
+                                               boundary - self.policy.short, boundary)
+            l_req, l_err, l_num = _window_sums(ticks, pres, perr, pnum,
+                                               boundary - self.policy.long, boundary)
+            sufficient = (l_num == self.policy.long and min(s_req, l_req) >= minimum)
             if not sufficient:
                 continue
-            burning = all(w.errors * 1_000_000 >= limit * w.requests for w in (short, long))
+            burning = (s_err * 1_000_000 >= limit * s_req
+                       and l_err * 1_000_000 >= limit * l_req)
             if burning != active:
                 transitions.append((boundary, 'open' if burning else 'resolve'))
                 active = burning
@@ -206,6 +325,151 @@ class Monitor:
                 db.execute('INSERT INTO history VALUES (?)', (boundary,))
             db.execute('UPDATE settings SET boundary=?, active=? WHERE id=1', (boundary, int(active)))
             return Assessment(short, long, status, bool(active), action)
+
+    def _assess(self, short, long, active):
+        limit = self.policy.error_budget_ppm * self.policy.multiplier
+        sufficient = (long.observed == self.policy.long
+                      and min(short.requests, long.requests) >= self.policy.minimum_requests)
+        if not sufficient:
+            return 'unknown', bool(active)
+        burning = all(w.errors * 1_000_000 >= limit * w.requests for w in (short, long))
+        return ('burning' if burning else 'healthy'), burning
+
+    def _prepare_span(self, db, start, stop):
+        rows = db.execute('SELECT COUNT(*) FROM buckets WHERE tick>=? AND tick<?',
+                          (max(0, start - self.policy.long), stop)).fetchone()[0]
+        if rows > _MAX_ADVANCE_WINDOW:
+            raise ValueError('advance range has too many buckets')
+        spans = self._spans_merge(self._spans(db), start + 1, stop)
+        anchor_boundary = db.execute(
+            'SELECT boundary FROM anchor').fetchone()[0]
+        after = [span for span in spans if span[1] > anchor_boundary]
+        if len(after) > _MAX_PROVISIONAL_SEGMENTS:
+            raise ValueError('advance has too many segments')
+
+    @staticmethod
+    def _spans_merge(spans, start, stop):
+        merged = list(spans)
+        merged.append((start, stop))
+        merged.sort()
+        result = []
+        for low, high in merged:
+            if result and low <= result[-1][1] + 1:
+                if high > result[-1][1]:
+                    result[-1] = (result[-1][0], high)
+            else:
+                result.append((low, high))
+        return result
+
+    @staticmethod
+    def _in_span(spans, point):
+        return any(start <= point <= stop for start, stop in spans)
+
+    def advance(self, stop, *, checkpoint_at=None, on_checkpoint=None):
+        """Evaluate every integer boundary in ``(start, stop]`` in order.
+
+        ``start`` is the boundary actually committed when the call begins. Each
+        boundary uses the ordinary half-open windows, request minimum, exact
+        integer threshold and ``unknown``-retains-activity rules; interior
+        boundaries become evaluation identities even when their bucket is absent.
+        Returns the ``Assessment`` at ``stop`` whose ``transition`` describes the
+        stop alone. A committed prefix is published per segment, so a checkpoint
+        sees either the original boundary or the fully evaluated prefix. Trusted
+        callers keep ``evaluate``/``advance``/``backfill``/``compact`` serial while
+        collectors and notification consumers may run concurrently; a callback
+        exception propagates unchanged and only committed prefixes remain.
+        """
+        if type(stop) is not int or not 0 <= stop < 2**63:
+            raise ValueError('invalid advance stop')
+        if type(self.policy.long) is not int or not 0 <= self.policy.long <= 4096:
+            raise ValueError('policy window is too wide for advance')
+        if checkpoint_at is not None:
+            if type(checkpoint_at) is not int or not 0 <= checkpoint_at < 2**63:
+                raise ValueError('invalid checkpoint')
+        if on_checkpoint is not None and not callable(on_checkpoint):
+            raise ValueError('invalid checkpoint callback')
+        if on_checkpoint is not None and checkpoint_at is None:
+            raise ValueError('invalid checkpoint')
+        with self._db(write=True) as db:
+            previous, active = db.execute('SELECT boundary, active FROM settings').fetchone()
+            if previous < 0:
+                raise ValueError('monitor has not been evaluated')
+            start = int(previous)
+            if stop < start:
+                raise ValueError('cannot advance to a superseded boundary')
+            if checkpoint_at is not None and not start < checkpoint_at < stop:
+                raise ValueError('invalid checkpoint')
+            if stop == start:
+                # No span, boundary or notification moves for a no-op advance.
+                short = self._window(db, stop, self.policy.short)
+                long = self._window(db, stop, self.policy.long)
+                status, _ = self._assess(short, long, active)
+                return Assessment(short, long, status, bool(active), '')
+            self._prepare_span(db, start, stop)
+            segments = ([(start, checkpoint_at), (checkpoint_at, stop)]
+                        if checkpoint_at is not None else [(start, stop)])
+        # Each segment commits in one transaction: the checkpoint may only see
+        # the original boundary or the fully evaluated prefix, and the stop is
+        # the last complete commit.
+        for segment_start, segment_stop in segments:
+            if segment_start == segment_stop:
+                continue
+            with self._db(write=True) as db:
+                if db.execute('SELECT boundary FROM settings').fetchone()[0] != segment_start:
+                    raise ValueError('monitor changed while advancing')
+                base_active = bool(db.execute('SELECT active FROM settings').fetchone()[0])
+                self._advance_range(db, segment_start, segment_stop, base_active)
+            if (checkpoint_at is not None and on_checkpoint is not None
+                    and segment_stop == checkpoint_at and checkpoint_at != stop):
+                with self._db() as db:
+                    commit = db.execute('SELECT boundary, active FROM settings').fetchone()
+                    short = self._window(db, checkpoint_at, self.policy.short)
+                    long = self._window(db, checkpoint_at, self.policy.long)
+                status, _ = self._assess(short, long, bool(commit[1]))
+                on_checkpoint(checkpoint_at,
+                              Assessment(short, long, status, bool(commit[1]), ''))
+        with self._db() as db:
+            committed, active = db.execute('SELECT boundary, active FROM settings').fetchone()
+            short = self._window(db, stop, self.policy.short)
+            long = self._window(db, stop, self.policy.long)
+            expected = db.execute('SELECT action FROM expected WHERE boundary=?',
+                                  (stop,)).fetchone()
+        if committed != stop:
+            raise ValueError('advance did not commit its stop')
+        status, _ = self._assess(short, long, active)
+        transition = expected[0] if expected else ''
+        return Assessment(short, long, status, bool(active), transition)
+
+    def _advance_range(self, db, start, stop, active):
+        """Evaluate ``(start, stop]`` and publish its spans in one transaction."""
+        spans = self._spans_merge(self._spans(db), start + 1, stop)
+        points = sorted({point for point in self._candidate_points(db, start + 1, stop)
+                         if self._in_span(spans, point)} | {stop})
+        rows = self._buckets_between(db, max(0, start - self.policy.long), stop)
+        ticks, pres, perr, pnum = _prefix_sums(rows)
+        limit = self.policy.error_budget_ppm * self.policy.multiplier
+        minimum = self.policy.minimum_requests
+        cursor = bool(active)
+        for point in points:
+            s_req, s_err, s_num = _window_sums(ticks, pres, perr, pnum,
+                                               point - self.policy.short, point)
+            l_req, l_err, l_num = _window_sums(ticks, pres, perr, pnum,
+                                               point - self.policy.long, point)
+            sufficient = (l_num == self.policy.long
+                          and min(s_req, l_req) >= minimum)
+            if not sufficient:
+                continue
+            burning = (s_err * 1_000_000 >= limit * s_req
+                       and l_err * 1_000_000 >= limit * l_req)
+            if burning != cursor:
+                action = 'open' if burning else 'resolve'
+                db.execute('INSERT INTO transitions VALUES (?,?)', (point, action))
+                db.execute('INSERT INTO expected VALUES (?,?)', (point, action))
+                cursor = burning
+        db.execute('DELETE FROM adv_spans')
+        db.executemany('INSERT INTO adv_spans VALUES (?,?)', spans)
+        db.execute('UPDATE settings SET boundary=?, active=? WHERE id=1',
+                   (stop, int(cursor)))
 
     def _evidence(self, db):
         """Read-only evidence for the latest committed evaluation boundary."""
@@ -551,6 +815,13 @@ class Monitor:
                 raise ValueError('observation is outside the correctable range')
             if db.execute('SELECT COUNT(*) FROM history').fetchone()[0] > _MAX_HISTORY:
                 raise ValueError('correction range has too many boundaries')
+            # Span capacity counts the non-adjacent evaluated ranges after the
+            # reclaim anchor; adjacent ranges were already merged into one span.
+            anchor_boundary = db.execute('SELECT boundary FROM anchor').fetchone()[0]
+            span_count = len([span for span in self._spans(db)
+                              if span[1] > anchor_boundary])
+            if span_count > _MAX_PROVISIONAL_SEGMENTS:
+                raise ValueError('correction range has too many segments')
             sealed_count = db.execute(
                 'SELECT COUNT(*) FROM buckets WHERE tick>=? AND tick<?',
                 (base_now, sealed_now)).fetchone()[0]
@@ -602,6 +873,9 @@ class Monitor:
             evaluated = db.execute(
                 'SELECT 1 FROM history WHERE boundary=?', (boundary,)).fetchone()
             if evaluated is None and boundary != sealed:
+                if not self._in_span(self._spans(db), boundary):
+                    raise ValueError('retention anchor was never evaluated')
+            if boundary > sealed:
                 raise ValueError('retention anchor was never evaluated')
             base, base_active = db.execute(
                 'SELECT base_boundary, base_active FROM meta').fetchone()
@@ -630,7 +904,25 @@ class Monitor:
             db.execute('UPDATE anchor SET boundary=?, active=?, floor=?, committed=1 WHERE id=1',
                        (boundary, int(active), floor))
             self._retire(db, floor)
+            # Registered advance ranges at or before the frozen anchor no longer
+            # need correction identity; keep only ranges that continue past it.
+            self._prune_spans(db, boundary)
             return floor
+
+    @staticmethod
+    def _prune_spans(db, boundary):
+        rows = [(int(start), int(stop)) for start, stop in
+                db.execute('SELECT start, stop FROM adv_spans ORDER BY start')]
+        kept = [(max(start, boundary + 1), stop) for start, stop in rows
+                if stop > boundary]
+        db.execute('DELETE FROM adv_spans')
+        merged = []
+        for start, stop in kept:
+            if merged and start <= merged[-1][1] + 1:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], stop))
+            else:
+                merged.append((start, stop))
+        db.executemany('INSERT INTO adv_spans VALUES (?,?)', merged)
 
     def capture(self, start, stop):
         """Snapshot raw buckets for ``[start, stop)`` and return a case id."""

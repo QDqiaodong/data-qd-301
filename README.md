@@ -44,6 +44,45 @@ backfill retried: added=1; boundary=5 burning active=True; audit=(1, (('add', 4,
 Reopen the same database to keep evaluating and reconciling; batches, acknowledgements and receipts are durable. SQLite serializes writers, so a caller driving `record`/`evaluate`/`backfill` serially can let `poll`/`ack` run concurrently while a report source stalls.
 
 
+## Continuous advance and scheduling checkpoints
+
+`advance(stop, *, checkpoint_at=None, on_checkpoint=None)` is the continuous evaluation entry. Its `start` is the boundary actually committed when the call begins (so it already has an evaluation). It registers and evaluates every integer boundary in `start < boundary <= stop` in order and returns the `Assessment` at `stop`; that assessment's `transition` describes only the stop. Boundaries evaluated on the way have an evaluation identity even when their bucket is absent and no transition was issued.
+
+`stop == start` with no checkpoint returns the current assessment at that boundary with an empty `transition` and writes nothing. `stop < start`, a monitor that was never evaluated, an illegal checkpoint, or an illegal argument raises `ValueError`. A policy `long` up to 4096 is accepted. Tick and bucket values keep the original non-boolean integer range below `2**63`.
+
+Everything else is the existing rule set applied per boundary: half-open windows, the request minimum, exact integer thresholds, and `unknown` retaining the active bit. An advance continues from the currently corrected active bit. Real `open`/`resolve` events on the advance path are delivered through `transitions(after=...)` and `poll`, each at its own boundary. A subsequent `backfill` corrects the advances' interior boundaries and the boundaries after them, still only adding the still-correctable sealed buckets; already-issued legacy transitions and pending batches are untouched, and `poll` delivers the corrected sequence after the old batch is acknowledged. `compact` may anchor on a still-correctable interior advance boundary and evaluates that point's current corrected active bit. A boundary that only a legacy `evaluate` crossed and never registered is still not usable for that correction or reclaim; `release_evidence()` keeps reporting the latest committed boundary.
+
+Long advances are sparse: the registration keeps contiguous evaluated ranges, so an empty gap of any length costs no per-tick row. Work tracks observed buckets, not gap ticks. The advance range may hold at most 262,144 existing buckets and at most 4,096 non-adjacent registered segments after the reclaim anchor (adjacent ranges merge); over-limit raises `ValueError` leaving the committed state as it was. The original backfill limits on sealed buckets, report rows and explicit evaluation boundaries still apply; interior advance boundaries do not consume the explicit-boundary quota. Request and error sums may exceed SQLite's signed 64-bit range and stay exact.
+
+A long advance can name an intermediate `checkpoint_at` (`start < checkpoint_at < stop`) and a callable `on_checkpoint`. An adjacent range is evaluated and committed, then `on_checkpoint(checkpoint_at, assessment)` is called once with that boundary's actual assessment; the caller may pause or exit the worker there and use `release_evidence()` to see what committed. During the callback the committed boundary is either the original `start` or exactly `checkpoint_at`, and a paused callback leaves the database open to other processes within a second (their buckets, reads and acknowledgements commit and are visible). `record` seals against the truly committed boundary: writes inside an already-committed prefix are rejected and their issued notifications survive; writes to still-unsealed buckets, including rewrites of existing ones, are picked up by the not-yet-published evaluation, so a completing advance never publishes a transition computed from stale values. A callback exception is re-raised unchanged; after a callback failure or a process exit only the original boundary or the fully committed prefix is visible, other processes' committed buckets and acknowledgements remain valid, and no uncommitted result has sealed a bucket or emitted a notification. Resume with `advance(stop)` from the actual committed boundary; published transitions are never repeated. Without a checkpoint the advance takes effect from one complete commit.
+
+```python
+from burn_alert import Monitor, Policy
+
+monitor = Monitor('slo.db', Policy(short=1, long=2, error_budget_ppm=10_000, multiplier=2))
+monitor.evaluate(2)                             # an explicit start is required first
+
+def pause(at, assessment):                      # runs after the prefix was committed
+    print(at, assessment.status)                # caller may stop the worker here
+    open('checkpoint.done', 'w').close()
+
+monitor.advance(9, checkpoint_at=4, on_checkpoint=pause)
+if monitor.release_evidence()[0] < 9:           # resume from the committed boundary
+    monitor.advance(9)
+```
+
+Run the temporary-database walkthrough with `python3 -B advance_demo.py`. It prints:
+
+```text
+checkpoint at=4 status=burning committed=4
+after stop: boundary=4 transitions=((4, 'open'),)
+pager initial: (1, (('add', 4, 'open'),))
+corrected: transitions=((4, 'open'), (5, 'resolve')) evidence=9
+pager correction: (2, (('add', 5, 'resolve'), ('add', 8, 'open'), ('add', 9, 'resolve')))
+compact(8) floor: 6
+```
+
+
 ## Rolling retention and on-duty cases
 
 A monitor keeps every observation bucket until `compact(boundary)` advances the retention anchor. The boundary must be a boundary the monitor actually evaluated and can still correct; re-submitting the latest successful anchor returns the same result and only reclaims content already made unreferenced. An earlier anchor, a boundary that was never evaluated, or an invalid argument raises `ValueError` and leaves state unchanged. An existing database starts from its current correction start, so the first compaction keeps the familiar range.
@@ -203,6 +242,7 @@ python3 -m venv .venv
 .venv/bin/python -B -m unittest -v
 .venv/bin/python -B demo.py
 .venv/bin/python -B backfill_demo.py
+.venv/bin/python -B advance_demo.py
 .venv/bin/python -B release_demo.py
 .venv/bin/python -B retention_demo.py
 .venv/bin/python -B handoff_demo.py
