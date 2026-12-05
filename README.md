@@ -104,6 +104,42 @@ elif decision == 'capacity':
 Run the temporary-database walkthrough with `python3 -B release_demo.py`. It prints granted, idempotent retry, finished, blocked, busy-after-unlock and released-headroom decisions.
 
 
+## Late-timeout review against one boundary
+
+`Monitor.review_timeouts(boundary, groups, budget=0, read=None)` reconciles late timeouts whose true ticks are known only at another system. `boundary` is the latest boundary the caller actually evaluated (`policy.long <= boundary < 2**63`, `policy.long <= 4096`). The buckets at that boundary are the original ones; their request counts already include these requests, and their error counts do not yet include these timeouts. The call only reads the latest evaluated boundary and the sealed buckets it needs, applies the usual half-open short/long windows, minimum requests and exact integer thresholds (equality reaches the threshold), and never writes a bucket, evaluates a boundary or changes alerts, notifications or release evidence. Its verdict is advisory and is not fed back into the online alert.
+
+`groups` is a list or tuple of 0–16 batches `(name, cost, variant0, variant1)`. Each batch is a set of mutually distinct late timeouts and exactly one of its two candidate attributions is real. `name` is a unique case-sensitive 1–32 character ASCII letter/digit/`_`/`-`; `cost` is a non-boolean integer 1–4. Each variant is 1–8 `(tick, errors)` pairs; ticks may be unordered but must not repeat within a variant and must satisfy `max(0, boundary - policy.long - 32) <= tick < boundary`. Errors are positive non-boolean integers, both variants of a batch carry the same error total (below `2**63`), and their attribution content differs. Picking one variant per batch adds its errors to the original error count; a selection is infeasible as soon as any tick's total exceeds its request count. Feasibility is judged jointly across all batches, so two individually legal attributions can still conflict. Every feasible selection is classified with the same window math; the result is `burning` only if both windows reach the threshold and `healthy` otherwise, and a status is signed only when every feasible selection agrees. If no feasible selection exists the call raises `ValueError` (never `healthy`).
+
+The return is `(status, reason, spent, observations)`. A determined result has `status` `healthy`/`burning`, `reason=None`; an undetermined one is `unknown` with the first applicable reason: `stale` (the latest evaluated boundary is not `boundary`, including never evaluated), `missing` (a bucket in the long window or touched by any candidate is absent, including retired ones), `low_traffic` (a window is below `minimum_requests`), or `budget` (feasible selections disagree and `budget` cannot guarantee a verdict). `spent` is the sum of costs actually charged, and `observations` lists `(name, variant)` in call order; results that need no read report `0` and `()`.
+
+Remote `read(name)` is called only after the observation checks pass, only while differing conclusions remain, and only when some plan can still finish inside `budget` regardless of the next answer. `budget` is a non-boolean integer 0–4; above 0 `read` must be callable. `read(name)` costs the batch's `cost` and returns a non-boolean integer 0 or 1 giving the real variant (0 or 1). Each `name` is read at most once per call. The planner picks the batch with the smallest worst-case total cost, breaking ties by `name` ascending, re-plans after each answer, and stops as soon as the verdict is forced. When no such plan fits it returns `('unknown', 'budget', 0, ())` and reads nothing. A malformed argument raises `ValueError` before any read. An `OSError` from `read` propagates unchanged; a non-0/1 answer raises `ValueError`; both end the review immediately, and the costs already incurred stay charged. A new call uses its own budget and a fresh committed observation; no progress carries over.
+
+The review completes against the committed version it started from. Another connection may write, evaluate or backfill while a `read` is pending, and even if the monitor advances to a newer boundary the open review still uses its original buckets and never midway becomes `stale`.
+
+```python
+from burn_alert import Monitor, Policy
+
+monitor = Monitor('slo.db', Policy(short=1, long=2, error_budget_ppm=10_000, multiplier=2))
+# boundary 4 was evaluated; both variants of each batch are known candidates.
+groups = [
+    ('a', 1, ((2, 2),), ((1, 1), (3, 1))),
+    ('b', 1, ((2, 1),), ((3, 1),)),
+    ('c', 1, ((1, 1),), ((2, 1),)),
+]
+
+def fetch(name):                 # read-only remote lookup; return 0 or 1
+    return answer_store[name]
+
+status, reason, spent, observations = monitor.review_timeouts(4, groups, budget=2, read=fetch)
+if status == 'unknown':
+    if reason == 'budget':      # raise the budget or gather attributions yourself
+        escalate(observations)
+    # stale/missing/low_traffic: refresh, backfill or wait for more traffic
+```
+
+Run the temporary-database walkthrough with `python3 -B timeout_review_demo.py`. It prints the budget-only stop, the adaptive two-query sequences for both verdicts, and a review that stays on its original snapshot while an online evaluation opens a newer alert.
+
+
 ## Collector handoff across clock scales
 
 `CollectorHandoff(monitor, primary, standby)` moves write ownership from an old collector to a new one while the monitor keeps its dual windows, sealing boundary and notification bookkeeping. `monitor` is an open `Monitor` with `policy.long <= 4096`. The two collector names differ and are fixed on first open; the first-named collector starts as owner. Names and `replay_id` values are case-sensitive 1–32 character ASCII letters, digits, `_` or `-`. All ticks and counts are non-boolean integers below `2**63` with `errors <= requests`.
@@ -170,6 +206,7 @@ python3 -m venv .venv
 .venv/bin/python -B release_demo.py
 .venv/bin/python -B retention_demo.py
 .venv/bin/python -B handoff_demo.py
+.venv/bin/python -B timeout_review_demo.py
 ```
 
 Expected demonstration output

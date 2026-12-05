@@ -20,6 +20,10 @@ _MAX_CAPTURES = 2
 _MAX_CAPTURE_SPAN = 8192
 _MAX_EVIDENCE_PAGE = 128
 _EVIDENCE_ROUNDS = 8
+_MAX_REVIEW_GROUPS = 16
+_MAX_REVIEW_BUDGET = 4
+_MAX_REVIEW_LONG = 4096
+_MAX_TIMEOUT_LOOKBACK = 32
 
 
 @dataclass(frozen=True)
@@ -229,6 +233,273 @@ class Monitor:
         """
         with self._db() as db:
             return self._evidence(db)
+
+    def review_timeouts(self, boundary, groups, budget=0, read=None):
+        """Check late timeouts against the committed evidence at ``boundary``.
+
+        ``groups`` holds batches of late timeouts; each batch has two candidate
+        attributions and exactly one is real. The result is ``(status, reason,
+        spent, observations)``. Remote ``read(name)`` calls are charged their
+        batch cost and are made only while ambiguous feasible attributions
+        remain and a plan is guaranteed to finish within ``budget``.
+        """
+        policy = self.policy
+        if type(policy.long) is not int or policy.long > _MAX_REVIEW_LONG:
+            raise ValueError('policy window is too wide for timeout review')
+        if type(boundary) is not int or not policy.long <= boundary < 2**63:
+            raise ValueError('invalid review boundary')
+        if type(budget) is not int or not 0 <= budget <= _MAX_REVIEW_BUDGET:
+            raise ValueError('invalid review budget')
+        if budget > 0 and not callable(read):
+            raise ValueError('invalid timeout reader')
+        if not isinstance(groups, (list, tuple)) or len(groups) > _MAX_REVIEW_GROUPS:
+            raise ValueError('invalid timeout groups')
+
+        lower = max(0, boundary - policy.long - _MAX_TIMEOUT_LOOKBACK)
+        parsed = []
+        names = set()
+        for item in groups:
+            try:
+                name, cost, variant0, variant1 = item
+            except (TypeError, ValueError):
+                raise ValueError('invalid timeout group') from None
+            if (type(name) is not str or not 1 <= len(name) <= 32
+                    or any(char not in _NAME_CHARS for char in name)):
+                raise ValueError('invalid timeout group name')
+            if name in names:
+                raise ValueError('duplicate timeout group name')
+            names.add(name)
+            if type(cost) is not int or not 1 <= cost <= 4:
+                raise ValueError('invalid timeout group cost')
+            variants = []
+            totals = []
+            for variant in (variant0, variant1):
+                if not isinstance(variant, (list, tuple)) or not 1 <= len(variant) <= 8:
+                    raise ValueError('invalid timeout candidate')
+                rows = []
+                seen = set()
+                total = 0
+                for entry in variant:
+                    try:
+                        tick, errors = entry
+                    except (TypeError, ValueError):
+                        raise ValueError('invalid timeout attribution') from None
+                    if (type(tick) is not int or not lower <= tick < boundary
+                            or type(errors) is not int or not 0 < errors < 2**63):
+                        raise ValueError('invalid timeout attribution')
+                    if tick in seen:
+                        raise ValueError('duplicate timeout tick')
+                    seen.add(tick)
+                    total += errors
+                    rows.append((tick, errors))
+                if total >= 2**63:
+                    raise ValueError('timeout error total is too large')
+                variants.append(tuple(rows))
+                totals.append(total)
+            if totals[0] != totals[1]:
+                raise ValueError('timeout candidates differ in error total')
+            if dict(variants[0]) == dict(variants[1]):
+                raise ValueError('timeout candidates are identical')
+            parsed.append((name, cost, variants[0], variants[1]))
+
+        short_start = boundary - policy.short
+        long_start = boundary - policy.long
+        with self._db() as db:
+            actual = db.execute('SELECT boundary FROM settings').fetchone()[0]
+            if actual != boundary:
+                return 'unknown', 'stale', 0, ()
+            rows = [(int(tick), int(requests), int(errors)) for tick, requests, errors
+                    in db.execute('SELECT tick, requests, errors FROM buckets '
+                                  'WHERE tick>=? AND tick<?', (long_start, boundary))]
+            if len(rows) != policy.long:
+                return 'unknown', 'missing', 0, ()
+            caps = {}
+            base_short = base_long = 0
+            short_requests = long_requests = 0
+            for tick, requests, errors in rows:
+                caps[tick] = requests - errors
+                long_requests += requests
+                base_long += errors
+                if tick >= short_start:
+                    short_requests += requests
+                    base_short += errors
+            # Candidate ticks before the long window only constrain the request
+            # ceiling; their overtime errors still count if a candidate picks them.
+            external = set()
+            for _, _, variant0, variant1 in parsed:
+                for variant in (variant0, variant1):
+                    for tick, _ in variant:
+                        if tick < long_start:
+                            external.add(tick)
+            for tick in external:
+                row = db.execute('SELECT requests, errors FROM buckets WHERE tick=?',
+                                 (tick,)).fetchone()
+                if row is None:
+                    return 'unknown', 'missing', 0, ()
+                caps[tick] = int(row[0]) - int(row[1])
+            if min(short_requests, long_requests) < policy.minimum_requests:
+                return 'unknown', 'low_traffic', 0, ()
+
+        limit = policy.error_budget_ppm * policy.multiplier
+
+        def contribution(variant):
+            short = long = 0
+            for tick, errors in variant:
+                if tick >= short_start:
+                    short += errors
+                if tick >= long_start:
+                    long += errors
+            return short, long
+
+        positions = [index for index, group in enumerate(parsed)
+                     if contribution(group[2]) != contribution(group[3])]
+        bit_of = {position: bit for bit, position in enumerate(positions)}
+        width = len(positions)
+        patterns = 1 << width
+        burn_bits = health_bits = 0
+
+        # Enumerate every feasible variant combination, pruning as soon as any
+        # tick exceeds its request ceiling. Each relevant variant pattern
+        # records whether its windows can burn and whether they can be healthy.
+        added = {}
+        count = len(parsed)
+
+        def enumerate_combinations(position, rel_index, short_add, long_add):
+            nonlocal burn_bits, health_bits
+            if position == count:
+                short_errors = base_short + short_add
+                long_errors = base_long + long_add
+                burning = (short_errors * 1_000_000 >= limit * short_requests
+                           and long_errors * 1_000_000 >= limit * long_requests)
+                bit = 1 << rel_index
+                if burning:
+                    burn_bits |= bit
+                else:
+                    health_bits |= bit
+                return
+            variants = parsed[position][2:]
+            for variant_index in (0, 1):
+                variant = variants[variant_index]
+                applied = []
+                delta_short = delta_long = 0
+                feasible = True
+                for tick, errors in variant:
+                    current = added.get(tick, 0)
+                    if current + errors > caps[tick]:
+                        feasible = False
+                        break
+                    added[tick] = current + errors
+                    applied.append((tick, current))
+                    if tick >= short_start:
+                        delta_short += errors
+                    if tick >= long_start:
+                        delta_long += errors
+                if feasible:
+                    next_index = rel_index
+                    bit = bit_of.get(position)
+                    if bit is not None:
+                        next_index |= variant_index << bit
+                    enumerate_combinations(position + 1, next_index,
+                                           short_add + delta_short, long_add + delta_long)
+                for tick, current in applied:
+                    if current:
+                        added[tick] = current
+                    else:
+                        del added[tick]
+
+        enumerate_combinations(0, 0, 0, 0)
+        possible = burn_bits | health_bits
+        if not possible:
+            raise ValueError('no feasible timeout attribution')
+
+        # A queried subset is a subcube of variant patterns. Walk it by ANDing
+        # the current burn/health masks with per-group masks; passing those
+        # masks down the recursion avoids materializing a mask per state.
+        masks = []
+        for bit_index in range(width):
+            block = 1 << bit_index
+            chunk = ((1 << block) - 1) << block
+            length = block << 1
+            while length < patterns:
+                chunk |= chunk << length
+                length <<= 1
+            masks.append(chunk)
+        universe = (1 << patterns) - 1
+        unreachable = 1 << 60
+        memo = {}
+        memo_limit = 4096
+
+        def plan(burn_mask, health_mask, fixed, values, remaining):
+            """Minimal worst-case cost and next batch index for the subcube."""
+            if not burn_mask or not health_mask:
+                return 0, -1
+            if remaining <= 0:
+                return unreachable, -1
+            key = (fixed, values, remaining)
+            cached = memo.get(key)
+            if cached is not None:
+                return cached
+            best_cost = unreachable
+            best_bit = -1
+            best_name = None
+            for bit_index, position in enumerate(positions):
+                bit = 1 << bit_index
+                if fixed & bit:
+                    continue
+                name = parsed[position][0]
+                cost = parsed[position][1]
+                if cost > remaining:
+                    continue
+                block = masks[bit_index]
+                burn_one = burn_mask & block
+                health_one = health_mask & block
+                burn_zero = burn_mask & (universe ^ block)
+                health_zero = health_mask & (universe ^ block)
+                side_one = plan(burn_one, health_one, fixed | bit, values | bit,
+                                remaining - cost)[0]
+                side_zero = plan(burn_zero, health_zero, fixed | bit,
+                                 values & ~bit, remaining - cost)[0]
+                worst = cost + (side_zero if side_zero > side_one else side_one)
+                if worst > remaining:
+                    continue
+                if worst < best_cost or (worst == best_cost and name < best_name):
+                    best_cost, best_bit, best_name = worst, bit_index, name
+            result = best_cost, best_bit
+            if len(memo) < memo_limit:
+                memo[key] = result
+            return result
+
+        fixed = values = 0
+        remaining = budget
+        spent = 0
+        observations = []
+        burn_mask, health_mask = burn_bits, health_bits
+        while True:
+            if not burn_mask:
+                return 'healthy', None, spent, tuple(observations)
+            if not health_mask:
+                return 'burning', None, spent, tuple(observations)
+            cost, bit_index = plan(burn_mask, health_mask, fixed, values, remaining)
+            if cost > remaining or bit_index < 0:
+                return 'unknown', 'budget', 0, ()
+            position = positions[bit_index]
+            name = parsed[position][0]
+            answer = read(name)
+            if type(answer) is not int or answer not in (0, 1):
+                raise ValueError('invalid timeout answer')
+            observations.append((name, answer))
+            spent += parsed[position][1]
+            remaining -= parsed[position][1]
+            fixed |= 1 << bit_index
+            block = masks[bit_index]
+            if answer:
+                values |= 1 << bit_index
+                burn_mask &= block
+                health_mask &= block
+            else:
+                values &= ~(1 << bit_index)
+                burn_mask &= universe ^ block
+                health_mask &= universe ^ block
 
     def transitions(self, after=-1):
         with self._db() as db:
